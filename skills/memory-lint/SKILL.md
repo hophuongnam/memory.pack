@@ -79,7 +79,7 @@ Today's date is available in the system prompt's `currentDate` block. Use it as 
 ## How to run the audit
 
 1. **Read the index** (`MEMORY.md`) and list all files in the memory dir. Build a set of indexed files and a set of on-disk files.
-2. **Read every memory file** in parallel (batch the Read calls in one message).
+2. **Print every memory file with Bash** (`cat`, several files in one call), not the `Read` tool: `Read` stamps `last_recalled` and `recall_count` on each file, so a lint would make the whole store look freshly used.
 3. **Extract references** from each body. A reference is any concrete claim that can be falsified: a path, host, IP, URL, date, service name, container name, port, command.
 4. **Verify** in parallel: batch `ls` / `command -v` / `tailscale status` / `docker ps` calls when applicable. Cap remote/expensive checks — prefer local verification.
 5. **Assemble the report** as a punch list grouped by severity:
