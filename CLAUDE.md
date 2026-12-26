@@ -57,7 +57,7 @@ verified in bundle 2.1.181, see
 `reference_cc_posttooluse_additionalcontext` in the project store).
 
 **Two-pass replay** (`hooks/replay.mjs`, detached by `session-end.sh` via
-`nohup`/`disown`; model = PINNED `claude-sonnet-5-5`, `MP_REPLAY_MODEL` env
+`replay_worker.py`; model = PINNED `claude-sonnet-5-5`, `MP_REPLAY_MODEL` env
 overrides, `thinking: {type:'between_tools'}` in BOTH passes (pinned by
 `test_replay_extraction`). History: the bare-`sonnet`-alias floated to Sonnet 5
 with an SDK update, and Sonnet 5.x runs adaptive thinking BY DEFAULT when the
@@ -71,24 +71,17 @@ silent amnesia) and the fix is an env edit; `maxTurns:6`, `tools:[]`,
 pass 1 → `.boot-context-<hash>` (consumed once by `boot-inject.sh`, archived
 to `sessions.log.md` + `SESSIONS.md`); pass 2 → strict "default NONE"
 promotion agent appends to `PENDING_MEMORIES.md` (proposes, never writes —
-runs detached without read access to memory bodies). **replay.mjs writes
-`.boot-context-<hash>` itself** (`$MP_BOOT_CTX`, write+rename) the moment
-pass 1 finishes, 2026-07-28: the launcher only renamed its stdout tmp at
-process EXIT, so a summary pass 1 already had waited out pass 2's whole
-second agent call (measured 4m58s end-to-end on a 520KB transcript). Exit
-0 with EMPTY stdout is therefore the normal success shape — the launcher's
-old `-s "$MP_TMP"` gate stamped the "Replay failed" banner over a good
-context; stdout survives as the fallback for a manual run. **Coupling:**
-dropping that gate means the launcher can no longer detect "exit 0 but
-nothing produced" — that guarantee now lives ENTIRELY in replay.mjs, which
-exits 3 whenever `bootContext` is empty. Never make an empty-context path
-exit 0. Pass 2's
-promotion note is appended only while the file is still unconsumed
-(`open('r+')` → ENOENT once boot-inject renamed it away), never re-created:
-a resurrected context re-injects the same summary into a later session.
-This shortens the wait; it does not close it — a ~200k-char Sonnet prompt
-never returns inside the 4s/9s poll windows, so boot-catchup still covers
-the residual gap. Transcript text comes
+runs detached without read access to memory bodies). The supervisor assigns a generation ID under a project lock.
+Pass 1 writes a private staging file, then immediately asks the supervisor
+to publish it if this generation is still current. A manual replay can
+still use stdout. Exit 0 with empty stdout is normal after direct delivery.
+Pass 2 checks file identity before appending its note. Boot injection moves
+the live summary to a PID-specific claim before it reads or archives it.
+A dead process's claim is recoverable on a later start. Only the current
+generation can publish failures or clear the shared PID. A missing optional
+SDK returns 2 and carries forward the previous summary.
+
+Transcript text comes
 from `_lib.mjs extractConversation` (skips isMeta + tool_result user
 entries, accepts string AND array-text prompts) bounded by
 `truncateConversation` (head+tail ≈200k chars — a long session must not
@@ -98,9 +91,9 @@ boot-context embedding the per-project `.replay-error-<hash>.log` tail —
 but ONLY when no context is on disk: a replay that dies in pass 2 AFTER
 pass 1 delivered keeps the delivered summary, and the failure shows through
 the error marker, the log and the notification alone, 2026-09-29).
-The detached launcher passes every dynamic value via `env` into a STATIC
-single-quoted body — interpolation was a parse error for quoted project
-paths (silent amnesia for `Nam's Proj`-style dirs).
+Dynamic values reach the supervisor through environment variables and
+argument arrays, including paths containing spaces and quotes.
+
 **Never replay a replay** (loop-breaker, 2026-07-25): agent SDK 0.3.x
 defaults `settingSources` to load-ALL-filesystem-settings (0.2.x isolated),
 so after the 0.3.220 upgrade (`90c495e`) every replay child ran the user's
@@ -179,6 +172,14 @@ acdesigntech/memory-project's backstop (see
 `reference_acdesigntech_memory_project` in the project store); their
 lsof-primary liveness was rebuilt as quiet-window-primary after the fd
 assumption failed against real CC. Pinned by `test_orphan_backstop`.
+
+`hooks/transcript.py` computes turns, conversation length, relevant output
+and token boundaries in one streaming pass. The Stop hooks and SessionEnd
+reuse per-session checkpoints. The cache verifies file identity, size, mtime
+and samples of the prefix and checkpoint boundary. Only complete lines
+advance the checkpoint. Arbitrary in-place edits in the middle followed by
+an append can evade the bounded samples. Remove the session checkpoint
+after rewriting a transcript outside the normal append workflow.
 
 **Memory-write split (4 ways):** (a) `auto-save-stop.sh` blocks every
 `SAVE_INTERVAL=10` REAL user turns (`_mp_real_user_turns` in `_lib.sh`:
@@ -276,7 +277,12 @@ not work for the user and was removed the same day. Pinned by
 derived, rebuilt at install — never packaged). `search-memories.py` =
 BM25 CLI behind the `memory-search` skill. `memory-search-inject.sh`
 auto-injects ≤3 prompt-relevant hits per UserPromptSubmit (bash+jq+sqlite3,
-~30ms; threshold + coverage filtered). Index is cross-project by design.
+threshold and coverage filtered). Local results get a 1.25× ranking weight.
+`MEMORY_SEARCH_SCOPE=project` restricts injection. Up to 32 rows, a match
+covering 80% of tokens with at least three exact words can bypass the default
+BM25 cutoff. Explicit thresholds remain strict. Index writers share a lock,
+retry contention and rebuild verified corruption into a separate file.
+`hooks/diagnostic.py` writes rotating, structured failure events.
 
 **`SCHEMA.md`** (repo root) is THE canonical memory contract for every
 project store — types, frontmatter, decay model. No per-project copy.
@@ -332,19 +338,15 @@ Engine root relocatable: `index/*.py` resolve the DB via
 override (SCHEMA pointers resolve, not literal). `hooks/_lib.mjs`
 `resolveSdkSpecifier` resolves the agent SDK portably (env > MPH-local >
 unix globals > Windows `%APPDATA%\npm` > bare; degrades gracefully).
-Install on any host: `git clone … && ./install.sh` (idempotent,
-null-command-safe settings.json merge; `--uninstall`/`--check`;
-`--with-sdk`). It also symlinks `~/.claude/statusline-command.sh`→
-`$PREFIX/statusline-command.sh` and merges `.statusLine` via
-`merge-settings.sh --statusline` (opt-in arg; ownership keyed on basename
-`statusline-command.sh` exactly like hooks; foreign statuslines + sibling
-keys e.g. `padding` untouched; a pre-existing real file is never clobbered;
-`--uninstall` removes the owned symlink + `.statusLine`). Likewise each
-`$PREFIX/skills/<name>` → `~/.claude/skills/<name>` (foreign-safe, same
-ownership rule; real dir of the same name skipped + warned) — skills are
-auto-discovered, so they have NO settings.json entry (covered by
-`test_install` only; the statusline path is covered by `test_install` +
-`test_settings_merge`). **Windows = WSL2** (engine runs unchanged). A native
+Install with `./install.sh` and verify using `./install.sh --doctor`.
+`install/manage.py` records exact commands, files and symlinks in the versioned
+`.memory-pack-install.json` receipt. It also powers `merge-settings.sh`.
+The old prefix comes from the receipt or the previous settings environment.
+A matching basename alone gives no ownership. Preserve unrelated files and
+links on install, upgrade and uninstall. Purge needs a matching receipt
+and checks the directory for unmanaged files before unwiring anything.
+
+**Windows = WSL2** (engine runs unchanged). A native
 PowerShell port was analyzed and **deliberately declined** (permanent
 dual-maintenance, negative-EV, reinvites silent amnesia). Native-only
 boundary documented at `tests/test_path_portability.mjs:1` — do NOT "fix"
@@ -353,7 +355,7 @@ or slug encoding for native without revisiting that decision.
 
 ## Tests
 
-29 suites in `tests/` — run all before any commit (CI mirrors the same
+30 suites in `tests/` — run all before any commit (CI mirrors the same
 loops on ubuntu + macos: `.github/workflows/test.yml`). Use this
 fail-propagating form — a bare `|| echo FAIL` loop exits 0 even when
 suites fail:
@@ -364,6 +366,8 @@ for t in tests/test_*.sh;  do if bash "$t" >/dev/null; then :; else echo "FAIL $
 for t in tests/test_*.mjs; do if node "$t" >/dev/null; then :; else echo "FAIL $t"; fail=1; fi; done
 exit $fail
 ```
+
+`test_reliability` runs isolated installer, race, recovery, transcript and search regressions plus `tests/benchmark_recall.py`.
 
 `test_hash_shim` (value-preservation + python3 + loud-fail + statusline
 parity), `test_mph_resolution` (MEMORY_PACK_HOME + no-hardcoded-path,
@@ -473,8 +477,7 @@ turn counters count REAL prompts, not tool_result/isMeta entries — a real
 substance rescue: few-turn sessions big on either axis (conversation
 chars / raw bytes) must replay, 0-turn headless must not, `MP_REPLAY_MIN_*`
 knobs mutation-pinned in both directions; a bytes-rescued session runs
-exactly ONE `jq -sr` transcript scan (the chars pass is skipped — hook
-timeout budget); the chars helper mirrors
+one shared incremental transcript scan; the chars helper mirrors
 `extractConversation` incl. first-assistant-block-only; plus auto-save-stop
 caching `<since_last> <interval>` to `${sid}_turns` every Stop for the
 statusline countdown — value-pinned, skipped on 0-turn Stops; plus the
@@ -586,7 +589,7 @@ long turn blind),
 `test_orphan_backstop` (the crash-orphan sweep: Layer A pins session-end.sh
 stamping `<sid>_end_handled` on every handled path — launch, trivial-skip,
 skip-sentinel — mutation-verified, and NOT before the transcript scan
-finishes (A4: a jq stub records a stamp that exists mid-scan — a hook killed
+finishes (A4: a Python stub records a stamp that exists mid-scan — a hook killed
 at the timeout must stay sweepable); Layer B drives the real sweep with a
 RECORDING session-end stub: happy-path synthesized stdin field-exact,
 baseline self-init + pre-baseline exemption, quiet-window, horizon,

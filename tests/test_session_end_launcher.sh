@@ -37,16 +37,16 @@ if printf '%s\n' "$CODE" | grep -qF '/tmp/replay-error.log'; then
 else
   ok "no fixed /tmp/replay-error.log in code"
 fi
-if printf '%s\n' "$CODE" | grep -qF '.tmp.$$'; then
-  ok "boot-context tmp file carries unique \$\$ suffix"
+if grep -q 'uuid.uuid4' "$HOOKS/replay_worker.py" && grep -q 'tmp.*token' "$HOOKS/replay_worker.py"; then
+  ok "replays use independent generation paths"
 else
-  bad "boot-context tmp file carries unique \$\$ suffix" "concurrent replays share one tmp path"
+  bad "missing per-generation staging"
 fi
 
 # --- fixtures ----------------------------------------------------------------
 ENGINE="$SBX/engine/hooks"
 mkdir -p "$ENGINE"
-cp "$HOOKS/session-end.sh" "$HOOKS/_lib.sh" "$ENGINE/"
+cp "$HOOKS/transcript.py" "$HOOKS/replay_worker.py" "$HOOKS/diagnostic.py" "$HOOKS/session-end.sh" "$HOOKS/_lib.sh" "$ENGINE/"
 chmod +x "$ENGINE/session-end.sh"
 # session-end.sh stamps $HOME/.claude/hook_state/<sid>_end_handled on EVERY
 # invocation (orphan-backstop ledger) — sandbox HOME or every fixture sid

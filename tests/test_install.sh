@@ -81,12 +81,8 @@ if [ -n "$(find "$PREFIX/index/search.db" -newer "$SBX/pre-install-ts" 2>/dev/nu
 else
   bad "search.db is freshly built, not shipped" "missing or older than pre-install timestamp"
 fi
-# SDK bare-import probe must use a literal specifier: `node -e '…' S=value`
-# puts S= in argv, not env, so process.env.S was undefined and the probe
-# branch could never succeed (false "SDK NOT found" warnings).
-grep -q 'await import("@anthropic-ai/claude-agent-sdk/sdk.mjs")' "$INSTALL" \
-  && ok "SDK bare-import probe uses a literal specifier" \
-  || bad "SDK bare-import probe uses a literal specifier" "dead post-command env assignment still present"
+# The installer and replay must probe from the same module root.
+grep -q 'await lib.loadSdk()' "$INSTALL" && ok "shared SDK resolver" || bad "shared SDK resolver"
 
 # settings merged: every manifest entry lands w/ prefix, foreign survives, env set.
 # Count comes FROM the manifest — it is the canonical registration list, so adding
@@ -142,6 +138,13 @@ mkdir -p "$PREFIX/node_modules/@anthropic-ai/claude-agent-sdk"
 printf 'export {}\n' > "$PREFIX/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs"
 printf '{}\n' > "$PREFIX/package.json"
 : > "$PREFIX/hooks/zz-stale-engine-file.sh"   # not in source → upgrade must clean it
+python3 - "$PREFIX/.memory-pack-install.json" <<'PY'
+import json,sys
+path = sys.argv[1]
+info = json.load(open(path))
+info["files"].append("hooks/zz-stale-engine-file.sh")
+json.dump(info,open(path,"w"))
+PY
 run --prefix "$PREFIX" --yes >/dev/null 2>&1
 { [ -f "$PREFIX/hooks/.boot-context-cafe1234" ] && [ -f "$PREFIX/hooks/.boot-context-last-cafe1234" ] \
   && [ -f "$PREFIX/hooks/.skip-replay-cafe1234" ]; } \
@@ -151,8 +154,8 @@ run --prefix "$PREFIX" --yes >/dev/null 2>&1
   && ok "re-install preserves engine-local SDK (node_modules + package.json)" \
   || bad "re-install preserves engine-local SDK (node_modules + package.json)"
 [ ! -e "$PREFIX/hooks/zz-stale-engine-file.sh" ] \
-  && ok "re-install still cleans stale engine files (--delete)" \
-  || bad "re-install still cleans stale engine files (--delete)"
+  && ok "re-install still cleans stale managed engine files" \
+  || bad "re-install still cleans stale managed engine files"
 mp2=$(jq '[.hooks[]?[]?.hooks[]?.command//empty|select(startswith("'"$PREFIX"'/hooks/"))]|length' "$FH/.claude/settings.json")
 [ "$mp2" = "$NHOOKS" ] && ok "idempotent re-install (still $NHOOKS, not doubled)" \
                        || bad "idempotent re-install" "got $mp2, want $NHOOKS"

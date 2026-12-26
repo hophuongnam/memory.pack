@@ -5,11 +5,11 @@
 // Idempotent per-day per-session via a sidecar marker so a single session
 // that re-reads the same memory doesn't inflate recall_count.
 
-import { readFileSync, writeFileSync, renameSync, existsSync, closeSync, openSync, readdirSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { linkSync, readFileSync, writeFileSync, renameSync, existsSync, closeSync, openSync, readdirSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { dirname, basename, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fmParse, fmSetInPlace, fmSerialize, appendAudit } from './_lib.mjs';
+import { fmParse, fmSetInPlace, fmSerialize, appendAudit, lockStore, publishMemory, retireArchive } from './_lib.mjs';
 
 const [, , memoryPath, sessionId] = process.argv;
 if (!memoryPath) process.exit(0);
@@ -22,128 +22,137 @@ if (!memoryPath) process.exit(0);
 const memDir = dirname(memoryPath);
 const markerName = `.recalled-${sessionId || 'nosession'}-${basename(memoryPath, '.md')}.touched`;
 const markerPath = join(memDir, markerName);
-const alreadyBumpedThisSession = sessionId && existsSync(markerPath);
-
-// Opportunistic cleanup: purge session markers older than 2 days so they
-// don't accumulate indefinitely. Cheap — runs at most once per Read.
-try {
-  const twoDaysAgo = Date.now() - 2 * 24 * 60 * 60 * 1000;
-  for (const entry of readdirSync(memDir)) {
-    if (!entry.startsWith('.recalled-') || !entry.endsWith('.touched')) continue;
-    const p = join(memDir, entry);
-    try {
-      if (statSync(p).mtimeMs < twoDaysAgo) unlinkSync(p);
-    } catch {
-      // ignore — file may have been removed by another hook in flight
-    }
-  }
-} catch {
-  // ignore
-}
-
-let body;
-let origStat;
-try {
-  body = readFileSync(memoryPath, 'utf8');
-  origStat = statSync(memoryPath);
-} catch {
-  process.exit(0);
-}
-
-// Parse frontmatter via the shared helper (_lib.mjs fmParse): every key is
-// read leading-whitespace tolerant, so the stock system-prompt's nested
-// `metadata: { type }` shape and CC's intermittent `node_type:` injection
-// are both parsed. The keys map feeds the archive-promote path below
-// (description/type/recall_count); it is NOT used to re-serialize. We never
-// restructure the file — shapes are tolerated on read, never mutated (see
-// SCHEMA.md). The Python indexer (`index-memories.py`) parses the same way
-// via `k.strip()`, so `type` resolves from any shape regardless of this hook.
-const fm = fmParse(body);
-if (!fm) process.exit(0);
-const { lines, keys, rest, eol } = fm;
-
-const today = new Date().toISOString().slice(0, 10);
-
-const prevCount = parseInt(keys.get('recall_count') || '0', 10) || 0;
-const newCount = alreadyBumpedThisSession ? prevCount : prevCount + 1;
-
-// In-place edit (shared fmSetInPlace): rewrite ONLY the two counter lines,
-// preserving each line's existing indentation; append at column 0 if
-// absent. Every other byte of the frontmatter — key order, the `metadata:`
-// wrapper, indentation, `node_type`, blank lines — is left exactly as the
-// author/harness wrote it.
-fmSetInPlace(lines, 'recall_count', String(newCount));
-fmSetInPlace(lines, 'last_recalled', today);
-
-const out = fmSerialize(lines, rest, eol);
-
-// ponytail: byte-identical re-read → skip the write entirely. A tmp+rename
-// changes the inode/ctime even when the bytes don't, which busts the Edit
-// tool's post-read freshness check (the "modified since read" race — see
-// feedback_memory_edit_recall_race.md). Same-session re-reads land here
-// (count already bumped, last_recalled already today), so this makes a
-// re-read a true no-op and stops pointless file churn. The first read of a
-// session still bumps+writes; that Read→Edit window is the residual race the
-// Bash+Python workaround covers.
-if (out === body) process.exit(0);
-
-// Preserve original mtime so `/memory-lint --decay` still sees the real
-// "last substantive write" time for legacy memories that lack a `created`
-// frontmatter field (the decay scorer falls back to mtime when `created`
-// is absent per SCHEMA.md). Without this, the hook would bump mtime on
-// every Read and make every legacy memory look perpetually fresh, breaking
-// decay scoring entirely. (Side note: this does NOT close the Edit-tool
-// race — Edit's freshness check compares content, not mtime, and the
-// recall bump rewrites content + changes ctime via the rename. The
-// Bash+Python workaround in feedback_memory_edit_recall_race.md is what
-// actually sidesteps Edit; see that memory for details.)
-// pid-suffixed tmp: two concurrent Reads (two sessions) on a fixed name
-// raced — the loser's renameSync threw ENOENT before its session marker
-// was written, so that session's next Read double-bumped. On failure,
-// clean the tmp and bail with the file untouched (no bump = no marker =
-// honest retry next Read). Mirrors archive-resurrect.mjs's write idiom.
-const tmp = `${memoryPath}.recall.tmp.${process.pid}`;
-try {
-  writeFileSync(tmp, out);
-  try {
-    utimesSync(tmp, origStat.atime, origStat.mtime);
-  } catch {
-    // non-fatal
-  }
-  renameSync(tmp, memoryPath);
-} catch {
-  try { unlinkSync(tmp); } catch {}
-  process.exit(0);
-}
-
-if (sessionId && !alreadyBumpedThisSession) {
-  try {
-    closeSync(openSync(markerPath, 'w'));
-  } catch {
-    // non-fatal
-  }
-}
-
-// === Auto-promote on recall threshold ===========================
-// If this Read landed on an archived memory and the bumped recall_count
-// clears PROMOTION_THRESHOLD, atomically move the file back to active and
-// add it to MEMORY.md. The threshold is absolute (not delta-since-archive)
-// because the schema doesn't track an `archived_at_recall_count` field —
-// see SCHEMA.md "Auto-promote on recall threshold". Defensive throughout:
-// any failure leaves the recall bump intact and the file in archive.
-// Number.isFinite guard: a garbage env value parses to NaN and
-// `newCount >= NaN` is false forever — promotion silently OFF.
+lockStore(memoryPath.includes('/memory/archive/') ? memoryRootOf(memoryPath) : memDir);
 const rawThreshold = parseInt(process.env.MEMORY_PROMOTION_THRESHOLD || '', 10);
 const PROMOTION_THRESHOLD = Number.isFinite(rawThreshold) ? rawThreshold : 3;
-const isArchived = memoryPath.includes('/memory/archive/');
-if (isArchived && newCount >= PROMOTION_THRESHOLD) {
+recall(0);
+
+function recall(attempt) {
+  const alreadyBumpedThisSession = sessionId && existsSync(markerPath);
+
+  // Opportunistic cleanup: purge session markers older than 2 days so they
+  // don't accumulate indefinitely. Cheap — runs at most once per Read.
   try {
-    promoteFromArchive(memoryPath, keys, newCount, markerName);
-  } catch (err) {
+    const twoDaysAgo = Date.now() - 2 * 24 * 60 * 60 * 1000;
+    for (const entry of readdirSync(memDir)) {
+      if (!entry.startsWith('.recalled-') || !entry.endsWith('.touched')) continue;
+      const p = join(memDir, entry);
+      try {
+        if (statSync(p).mtimeMs < twoDaysAgo) unlinkSync(p);
+      } catch {
+        // ignore — file may have been removed by another hook in flight
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  let body;
+  let origStat;
+  try {
+    body = readFileSync(memoryPath, 'utf8');
+    origStat = statSync(memoryPath);
+  } catch {
+    process.exit(0);
+  }
+
+  // Parse frontmatter via the shared helper (_lib.mjs fmParse): every key is
+  // read leading-whitespace tolerant, so the stock system-prompt's nested
+  // `metadata: { type }` shape and CC's intermittent `node_type:` injection
+  // are both parsed. The keys map feeds the archive-promote path below
+  // (description/type/recall_count); it is NOT used to re-serialize. We never
+  // restructure the file — shapes are tolerated on read, never mutated (see
+  // SCHEMA.md). The Python indexer (`index-memories.py`) parses the same way
+  // via `k.strip()`, so `type` resolves from any shape regardless of this hook.
+  const fm = fmParse(body);
+  if (!fm) process.exit(0);
+  const { lines, keys, rest, eol } = fm;
+
+  const today = new Date().toISOString().slice(0, 10);
+
+  const prevCount = parseInt(keys.get('recall_count') || '0', 10) || 0;
+  const newCount = alreadyBumpedThisSession ? prevCount : prevCount + 1;
+
+  // In-place edit (shared fmSetInPlace): rewrite ONLY the two counter lines,
+  // preserving each line's existing indentation; append at column 0 if
+  // absent. Every other byte of the frontmatter — key order, the `metadata:`
+  // wrapper, indentation, `node_type`, blank lines — is left exactly as the
+  // author/harness wrote it.
+  fmSetInPlace(lines, 'recall_count', String(newCount));
+  fmSetInPlace(lines, 'last_recalled', today);
+
+  const out = fmSerialize(lines, rest, eol);
+
+  // ponytail: byte-identical re-read → skip the write entirely. A tmp+rename
+  // changes the inode/ctime even when the bytes don't, which busts the Edit
+  // tool's post-read freshness check (the "modified since read" race — see
+  // feedback_memory_edit_recall_race.md). Same-session re-reads land here
+  // (count already bumped, last_recalled already today), so this makes a
+  // re-read a true no-op and stops pointless file churn. The first read of a
+  // session still bumps+writes; that Read→Edit window is the residual race the
+  // Bash+Python workaround covers.
+  if (out === body) process.exit(0);
+
+  // Preserve original mtime so `/memory-lint --decay` still sees the real
+  // "last substantive write" time for legacy memories that lack a `created`
+  // frontmatter field (the decay scorer falls back to mtime when `created`
+  // is absent per SCHEMA.md). Without this, the hook would bump mtime on
+  // every Read and make every legacy memory look perpetually fresh, breaking
+  // decay scoring entirely. (Side note: this does NOT close the Edit-tool
+  // race — Edit's freshness check compares content, not mtime, and the
+  // recall bump rewrites content + changes ctime via the rename. The
+  // Bash+Python workaround in feedback_memory_edit_recall_race.md is what
+  // actually sidesteps Edit; see that memory for details.)
+  // pid-suffixed tmp: two concurrent Reads (two sessions) on a fixed name
+  // raced — the loser's renameSync threw ENOENT before its session marker
+  // was written, so that session's next Read double-bumped. On failure,
+  // clean the tmp and bail with the file untouched (no bump = no marker =
+  // honest retry next Read). Mirrors archive-resurrect.mjs's write idiom.
+  const tmp = `${memoryPath}.recall.tmp.${process.pid}`;
+  try {
+    writeFileSync(tmp, out, {flag:'wx', mode:0o600});
     try {
-      const log = archivePromoteLog(memoryPath);
-      appendAudit(log, `${new Date().toISOString()} error ${basename(memoryPath)} (${err && err.message ? err.message : String(err)})\n`);
-    } catch {}
+      utimesSync(tmp, origStat.atime, origStat.mtime);
+    } catch {
+      // non-fatal
+    }
+  } catch (err) {
+    if (err.code !== 'EEXIST') { try { unlinkSync(tmp); } catch {} }
+    throw err;
+  }
+
+  if (!publishMemory(memoryPath, tmp, body)) {
+    if (attempt < 3) return recall(attempt + 1);
+    throw new Error("memory changed repeatedly during recall");
+  }
+
+  if (sessionId && !alreadyBumpedThisSession) {
+    try {
+      closeSync(openSync(markerPath, 'w'));
+    } catch {
+      // non-fatal
+    }
+  }
+
+  // === Auto-promote on recall threshold ===========================
+  // If this Read landed on an archived memory and the bumped recall_count
+  // clears PROMOTION_THRESHOLD, atomically move the file back to active and
+  // add it to MEMORY.md. The threshold is absolute (not delta-since-archive)
+  // because the schema doesn't track an `archived_at_recall_count` field —
+  // see SCHEMA.md "Auto-promote on recall threshold". Defensive throughout:
+  // any failure leaves the recall bump intact and the file in archive.
+  // Number.isFinite guard: a garbage env value parses to NaN and
+  // `newCount >= NaN` is false forever — promotion silently OFF.
+  const isArchived = memoryPath.includes('/memory/archive/');
+  if (isArchived && newCount >= PROMOTION_THRESHOLD) {
+    try {
+      promoteFromArchive(memoryPath, keys, newCount, markerName, out);
+    } catch (err) {
+      try {
+        const log = archivePromoteLog(memoryPath);
+        appendAudit(log, `${new Date().toISOString()} error ${basename(memoryPath)} (${err && err.message ? err.message : String(err)})\n`);
+      } catch {}
+    }
   }
 }
 
@@ -163,7 +172,7 @@ function archivePromoteLog(memoryPath) {
   return join(memoryRootOf(memoryPath), '.archive-promote.log');
 }
 
-function promoteFromArchive(archivePath, keys, recallCount, markerNameForMove) {
+function promoteFromArchive(archivePath, keys, recallCount, markerNameForMove, expected) {
   const activePath = join(memoryRootOf(archivePath), basename(archivePath));
   const log = archivePromoteLog(archivePath);
   const stamp = new Date().toISOString();
@@ -173,9 +182,9 @@ function promoteFromArchive(archivePath, keys, recallCount, markerNameForMove) {
     return;
   }
 
-  // Atomic move. renameSync is atomic on the same filesystem (always true
-  // here — archive/ is a subdir of memory/).
-  renameSync(archivePath, activePath);
+  // A destination created after the existence check must never be replaced.
+  linkSync(archivePath, activePath);
+  if (!retireArchive(archivePath, expected)) return;
 
   // Move the session-recall sidecar so a same-session re-Read still
   // dedups correctly at the new path.
@@ -240,7 +249,7 @@ function titleFromFilename(filename) {
   return t ? t.charAt(0).toUpperCase() + t.slice(1) : slug;
 }
 
-function updateMemoryIndex(activePath, keys) {
+function updateMemoryIndex(activePath, keys, attempt = 0) {
   const memDir = dirname(activePath);
   const indexPath = join(memDir, 'MEMORY.md');
   if (!existsSync(indexPath)) return false;
@@ -292,7 +301,10 @@ function updateMemoryIndex(activePath, keys) {
   // promotions installed each other's content and one entry vanished while
   // its audit line said index_updated=true.
   const tmp = `${indexPath}.promote.tmp.${process.pid}`;
-  writeFileSync(tmp, out);
-  renameSync(tmp, indexPath);
+  writeFileSync(tmp, out, {flag:'wx', mode:0o600});
+  if (!publishMemory(indexPath, tmp, content)) {
+    if (attempt < 3) return updateMemoryIndex(activePath, keys, attempt + 1);
+    throw new Error("index changed repeatedly during promotion");
+  }
   return true;
 }

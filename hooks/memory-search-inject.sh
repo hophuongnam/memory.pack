@@ -163,15 +163,35 @@ else
   MIN_MATCHES=$(awk -v t="$TOTAL_TOKENS" -v p="$MIN_COVERAGE_PCT" 'BEGIN{n=int((t*p+99)/100); if(n<1)n=1; print n}')
 fi
 
-# Top SQL_LIMIT hits ranked by BM25. Pipe-separated. We fetch a body
-# excerpt (substr 1..1500) so the coverage filter has enough text to
-# substring-match query tokens. Description and body may contain pipes
-# (rare) — the awk filter below uses fixed FS expectations and treats
-# the LAST trailing fields as body to absorb stray pipes safely.
+# CC's transcript parent is stable across mid-session directory changes.
+# Project-only search fails closed when no project can be identified.
+PROJECT=""
+case "$TRANSCRIPT" in
+  */projects/*/*.jsonl) dir=${TRANSCRIPT%/*}; PROJECT=${dir##*/} ;;
+esac
+if [ -z "$PROJECT" ]; then
+  root=$(printf '%s' "$INPUT" | jq -r '.workspace.project_dir // .workspace.projectDir // .cwd // empty')
+  if [ -n "$root" ]; then
+    . "${0%/*}/_lib.sh" || exit 0
+    PROJECT=$(_mp_slugify "$root") || exit 0
+  fi
+fi
+case "$PROJECT" in *[!a-zA-Z0-9-]*) PROJECT="" ;; esac
+SCOPE_FILTER=""
+case "${MEMORY_SEARCH_SCOPE:-all}" in
+  all) ;;
+  project) [ -n "$PROJECT" ] || exit 0
+           SCOPE_FILTER="AND project = '$PROJECT'" ;;
+  *) exit 0 ;;
+esac
+# Small stores lack sufficient document frequency variation for the fixed
+# BM25 cutoff. Never relax an explicit threshold.
+ADAPTIVE=1
+[ -z "${MEMORY_SEARCH_THRESHOLD:-}" ] || ADAPTIVE=0
 SQL_LIMIT_FETCH=$((SQL_LIMIT * 3))
 HITS=$(sqlite3 -separator $'\x01' "$DB" <<SQL 2>/dev/null
 SELECT
-  printf('%.2f', bm25(memories)),
+  (SELECT count(*) FROM files), printf('%.2f', bm25(memories)),
   status,
   type,
   project,
@@ -180,11 +200,15 @@ SELECT
   replace(replace(COALESCE(description, ''), char(10), ' '), char(13), ' '),
   substr(replace(replace(COALESCE(body, ''), char(10), ' '), char(13), ' '), 1, 1500)
 FROM memories
-WHERE memories MATCH '$QUERY'
-ORDER BY bm25(memories)
+WHERE memories MATCH '$QUERY' $SCOPE_FILTER
+ORDER BY bm25(memories) * CASE WHEN project = '$PROJECT' THEN 1.25 ELSE 1 END,
+         project = '$PROJECT' DESC, abs_path
 LIMIT $SQL_LIMIT_FETCH;
 SQL
-)
+) || {
+  python3 "${0%/*}/diagnostic.py" search query_failed 2>/dev/null
+  exit 0
+}
 [ -z "$HITS" ] && exit 0
 
 # Threshold + coverage filter + output cap. BM25 is negative; smaller
@@ -197,15 +221,15 @@ HOME_SLUG=$(printf '%s' "$HOME" | LC_ALL=C sed 's|[^a-zA-Z0-9]|-|g')
 
 BODY=$(printf '%s\n' "$HITS" | awk -F$'\x01' \
   -v t="$THRESHOLD" -v cap="$OUTPUT_LIMIT" \
-  -v home_slug="$HOME_SLUG" \
+  -v adaptive="$ADAPTIVE" -v home_slug="$HOME_SLUG" \
   -v min_match="$MIN_MATCHES" -v tokens="$TOKENS" '
 BEGIN {
   n_tok = split(tokens, tok_arr, " ");
 }
-NF >= 8 && ($1 + 0.0) <= (t + 0.0) {
-  rank = $1; status = $2; type = $3; project = $4;
-  path = $5; name = $6; desc = $7; body = $8;
-  for (i = 9; i <= NF; i++) body = body "\x01" $i;
+NF >= 9 {
+  size = $1; rank = $2; status = $3; type = $4; project = $5;
+  path = $6; name = $7; desc = $8; body = $9;
+  for (i = 10; i <= NF; i++) body = body "\x01" $i;
 
   # Coverage check: how many distinct query tokens appear (case-insensitive
   # substring) in the searchable surface of this hit?
@@ -215,6 +239,15 @@ NF >= 8 && ($1 + 0.0) <= (t + 0.0) {
     if (tok_arr[i] != "" && index(haystack, tok_arr[i]) > 0) matches++;
   }
   if (matches < (min_match + 0)) next;
+
+  if ((rank + 0) > (t + 0)) {
+    if (!adaptive || size > 32 || n_tok < 3) next;
+    gsub(/[^a-z0-9_]+/, " ", haystack);
+    exact = 0;
+    for (i = 1; i <= n_tok; i++)
+      if (index(" " haystack " ", " " tok_arr[i] " ")) exact++;
+    if (exact < 3 || exact * 100 < n_tok * 80) next;
+  }
 
   desc_short = desc;
   if (length(desc_short) > 160) desc_short = substr(desc_short, 1, 160) "…";

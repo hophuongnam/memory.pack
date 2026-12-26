@@ -20,6 +20,13 @@ import argparse
 import os
 import pathlib
 import sqlite3
+import fcntl
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "hooks"))
+from diagnostic import report
 
 HOME = pathlib.Path.home()
 PROJECTS_ROOT = HOME / ".claude" / "projects"
@@ -27,7 +34,9 @@ PROJECTS_ROOT = HOME / ".claude" / "projects"
 # it; on the original Mac it points at ~/Resilio.Sync/Memory.Pack so this
 # path is unchanged), else ~/.memory-pack.
 _MPH = os.environ.get("MEMORY_PACK_HOME")
-DB_PATH = (pathlib.Path(_MPH) if _MPH else HOME / ".memory-pack") / "index" / "search.db"
+DB_PATH = (
+    (pathlib.Path(_MPH) if _MPH else HOME / ".memory-pack") / "index" / "search.db"
+)
 
 SKIP_BASENAMES = {
     "MEMORY.md",
@@ -175,34 +184,52 @@ def walk_memory_files():
                 yield md
 
 
-def open_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH))
+def connect(path):
+    conn = sqlite3.connect(str(path), timeout=0.4)
     try:
         conn.executescript(SCHEMA_SQL)
-    except sqlite3.DatabaseError:
-        # A corrupt/garbage db raised here on EVERY invocation and wedged
-        # the index forever — all four workers run detached with stdio
-        # /dev/null'd, so nothing ever surfaced. The index is derived
-        # state: drop it and recreate; the next reconcile refills it.
+        return conn
+    except Exception:
         conn.close()
-        for suffix in ("", "-wal", "-shm"):
-            try:
-                os.unlink(str(DB_PATH) + suffix)
-            except OSError:
-                pass
-        conn = sqlite3.connect(str(DB_PATH))
-        conn.executescript(SCHEMA_SQL)
-    return conn
+        raise
+
+
+def replace_corrupt_index():
+    # Writer lock held. Publish only a complete, validated snapshot.
+    fd, name = tempfile.mkstemp(dir=DB_PATH.parent, prefix="search.db-rebuild-")
+    os.close(fd)
+    try:
+        conn = connect(name)
+        try:
+            rebuild(conn)
+            if conn.execute("PRAGMA quick_check").fetchone() != ("ok",):
+                raise sqlite3.DatabaseError("replacement failed quick_check")
+        finally:
+            conn.close()
+        for suffix in ("-wal", "-shm", "-journal"):
+            if os.path.exists(str(DB_PATH) + suffix):
+                raise sqlite3.DatabaseError("recovery pending, SQLite sidecars present")
+        os.replace(name, DB_PATH)
+        report("index", "recovered")
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 def upsert(conn, path: pathlib.Path) -> str:
     """Insert or update a single file. Returns 'inserted', 'updated', or 'skipped'."""
+    try:
+        before = path.stat()
+    except OSError:
+        return "skipped"
     rec = read_record(path)
     if rec is None:
         return "skipped"
     try:
-        mtime = path.stat().st_mtime_ns
+        after = path.stat()
+        if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+            return "skipped"
+        mtime = after.st_mtime_ns
     except OSError:
         return "skipped"
     abs_path = rec["abs_path"]
@@ -228,9 +255,7 @@ def upsert(conn, path: pathlib.Path) -> str:
                 rowid,
             ),
         )
-        conn.execute(
-            "UPDATE files SET mtime=? WHERE abs_path=?", (mtime, abs_path)
-        )
+        conn.execute("UPDATE files SET mtime=? WHERE abs_path=?", (mtime, abs_path))
         return "updated"
     cur = conn.execute(
         "INSERT INTO memories(type, name, description, body, "
@@ -254,9 +279,7 @@ def upsert(conn, path: pathlib.Path) -> str:
 
 
 def delete_path(conn, abs_path: str) -> bool:
-    cur = conn.execute(
-        "SELECT rowid_in_fts FROM files WHERE abs_path = ?", (abs_path,)
-    )
+    cur = conn.execute("SELECT rowid_in_fts FROM files WHERE abs_path = ?", (abs_path,))
     row = cur.fetchone()
     if not row:
         return False
@@ -274,8 +297,7 @@ def sync_incremental(conn):
         except OSError:
             continue
     in_db = {
-        row[0]: row[1]
-        for row in conn.execute("SELECT abs_path, mtime FROM files")
+        row[0]: row[1] for row in conn.execute("SELECT abs_path, mtime FROM files")
     }
     added = updated = deleted = 0
     for abs_path in in_db.keys() - on_disk.keys():
@@ -294,9 +316,11 @@ def sync_incremental(conn):
 
 
 def rebuild(conn):
-    conn.execute("DROP TABLE IF EXISTS memories")
-    conn.execute("DROP TABLE IF EXISTS files")
-    conn.executescript(SCHEMA_SQL)
+    # Keep DDL and inserts in one transaction so readers see either full version.
+    conn.executescript(
+        "BEGIN IMMEDIATE; DROP TABLE IF EXISTS memories; "
+        "DROP TABLE IF EXISTS files; " + SCHEMA_SQL
+    )
     count = 0
     for p in walk_memory_files():
         if upsert(conn, p) == "inserted":
@@ -318,7 +342,44 @@ def main():
     parser.add_argument("--quiet", action="store_true", help="no stdout")
     args = parser.parse_args()
 
-    conn = open_db()
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(DB_PATH) + "-writer.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        recovered = False
+        for attempt in range(4):
+            try:
+                return sync(args)
+            except sqlite3.DatabaseError as exc:
+                # Extended result codes include the primary code in the low byte.
+                code = getattr(exc, "sqlite_errorcode", 0) & 255
+                if code in (5, 6) or str(exc) in (
+                    "database is locked",
+                    "database table is locked",
+                ):
+                    if attempt < 3:
+                        time.sleep(0.05 * 2**attempt)
+                        continue
+                    report("index", "busy")
+                elif (
+                    not recovered
+                    and attempt < 3
+                    and (
+                        code in (11, 26)
+                        or str(exc)
+                        in (
+                            "file is not a database",
+                            "database disk image is malformed",
+                        )
+                    )
+                ):
+                    recovered = True
+                    replace_corrupt_index()
+                    continue
+                raise
+
+
+def sync(args):
+    conn = connect(DB_PATH)
     try:
         if args.rebuild:
             count = rebuild(conn)
@@ -350,4 +411,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, sqlite3.Error) as exc:
+        report("index", getattr(exc, "sqlite_errorname", type(exc).__name__))
+        raise

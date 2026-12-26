@@ -36,7 +36,7 @@ _live=0
 for f in "$d"/.boot-context-*; do
   case "$f" in
     *-last-*) continue ;;   # carry-forward snapshot, not fresh
-    *.tmp.*)  continue ;;   # a RUNNING replay's tmp — not consumable yet;
+    *.claim.*|*.tmp.*)  continue ;;   # a RUNNING replay's tmp — not consumable yet;
                             # without this arm every tool call in every
                             # session pays the stdin+jq+hash forks for the
                             # whole minutes-long replay window

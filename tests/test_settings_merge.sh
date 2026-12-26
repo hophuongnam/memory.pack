@@ -30,7 +30,7 @@ cat > "$TMP/settings.json" <<'JSON'
 {
   "theme": "dark",
   "permissions": { "allow": ["Bash(ls:*)"] },
-  "env": { "CLAUDE_CODE_EFFORT_LEVEL": "max", "ENABLE_TOOL_SEARCH": "1" },
+  "env": { "MEMORY_PACK_HOME": "/old/Memory.Pack", "CLAUDE_CODE_EFFORT_LEVEL": "max", "ENABLE_TOOL_SEARCH": "1" },
   "hooks": {
     "PostToolUse": [
       { "matcher": "Read", "hooks": [ { "type": "command", "command": "/old/Memory.Pack/hooks/memory-recall.sh", "timeout": 3 } ] },
@@ -107,7 +107,7 @@ echo '{}' > "$TMP/clean.json"
 "$MERGE" --prefix "$PREFIX" --manifest "$MAN" --statusline "$SLC" --uninstall < "$TMP/clean.ins" > "$TMP/clean.un" 2>/dev/null
 if [ "$(jq -cS . "$TMP/clean.un")" = "{}" ]; then ok "clean-host install→uninstall is pristine {}"; else bad "clean-host uninstall pristine {}" "got $(jq -cS . "$TMP/clean.un")"; fi
 
-# === statusLine wiring: opt-in via --statusline, basename-owned, foreign-safe,
+# === statusLine wiring: opt-in via --statusline, path-owned, foreign-safe,
 #     sibling-key-preserving, idempotent (mirrors the hook merge contract) ===
 SL="/sandbox/.claude/statusline-command.sh"   # the managed symlink path install.sh passes
 
@@ -125,7 +125,7 @@ jq -e '.statusLine.command=="/Applications/SuperIsland.app/sl.sh" and .statusLin
   && ok "statusLine: foreign statusline untouched" || bad "statusLine: foreign statusline untouched"
 
 # stale MP statusline (our basename, old path) -> command UPGRADED, sibling key kept
-echo '{"statusLine":{"type":"command","command":"bash /old/p/statusline-command.sh","padding":7}}' > "$TMP/sl_stale.json"
+echo '{"env":{"MEMORY_PACK_HOME":"/old/p"},"statusLine":{"type":"command","command":"bash /old/p/statusline-command.sh","padding":7}}' > "$TMP/sl_stale.json"
 "$MERGE" --prefix "$PREFIX" --manifest "$MAN" --statusline "$SL" < "$TMP/sl_stale.json" > "$TMP/sl_stale.out" 2>/dev/null
 jq -e --arg c "bash $SL" '.statusLine.command==$c and .statusLine.padding==7' "$TMP/sl_stale.out" >/dev/null 2>&1 \
   && ok "statusLine: stale MP upgraded, sibling keys preserved" || bad "statusLine: stale MP upgraded + siblings"

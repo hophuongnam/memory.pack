@@ -1,7 +1,7 @@
 // Replay agent: reads session transcript and produces boot context for the
 // next session, plus an optional memory-promotion proposal pass.
 //
-// Called by session-end.sh at SessionEnd (detached via nohup).
+// Called by session-end.sh at SessionEnd (detached by replay_worker.py).
 // Usage: node replay.mjs <session-id> <cwd>
 //
 // Two passes:
@@ -10,15 +10,30 @@
 //      ~/.claude/projects/<slug>/memory/PENDING_MEMORIES.md for human-in-the-
 //      loop review by a future session.
 
-import { resolveSdkSpecifier, extractConversation, truncateConversation, isUsageLimitSignal, slugify } from './_lib.mjs';
+import { loadSdk, resolveSdkSpecifier, extractConversation, truncateConversation, isUsageLimitSignal, slugify } from './_lib.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 // SDK location is host-dependent (Homebrew on macOS, npm-global or
 // engine-local on Linux). Resolve portably instead of hardcoding a path.
-const { getSessionMessages, query } = await import(resolveSdkSpecifier());
+const sdk = resolveSdkSpecifier();
+let api;
+try {
+  api = await loadSdk(sdk);
+} catch (error) {
+  // A missing optional package disables replay. A broken installed SDK
+  // (including missing transitive imports) must still surface as a failure.
+  if (sdk === '@anthropic-ai/claude-agent-sdk/sdk.mjs' &&
+      error.code === 'ERR_MODULE_NOT_FOUND' &&
+      error.message.includes("Cannot find package '@anthropic-ai/claude-agent-sdk'")) {
+    process.exit(2);
+  }
+  throw error;
+}
+const { getSessionMessages, query } = api;
 
 // Loop breaker: every descendant (SDK-spawned claude child and the hook
 // subprocesses IT spawns) inherits this. Memory.Pack hooks exit early when
@@ -31,8 +46,8 @@ const { getSessionMessages, query } = await import(resolveSdkSpecifier());
 process.env.MP_REPLAY_CHILD = '1';
 
 // Exit codes:
-//   0 = success (boot context written to stdout)
-//   2 = benign no-op (no session id on argv — nothing to replay)
+//   0 = success (delivered or written to stdout)
+//   2 = benign no-op (optional SDK absent, no session id, or usage limit)
 //   3 = real failure (SDK error, empty messages/transcript, empty result,
 //       thrown exception). Empty messages/transcript are REAL failures,
 //       not benign: a session only reaches replay.mjs after passing
@@ -242,13 +257,17 @@ if (!bootContext) {
 // ───────────────────────────────────────────────────────────────────────
 const bootCtxPath = process.env.MP_BOOT_CTX || '';
 let delivered = false;
+let deliveredFile;
 if (bootContext && bootCtxPath) {
-  // .tmp.<pid> keeps concurrent same-project replays off one path, and matches
-  // the "$BOOT_CTX".tmp* sweep session-end.sh already runs at launch.
+  // The supervisor gives each replay a private staging path.
   const tmp = `${bootCtxPath}.tmp.deliver.${process.pid}`;
   try {
     await fs.writeFile(tmp, bootContext.endsWith('\n') ? bootContext : `${bootContext}\n`);
+    deliveredFile = await fs.stat(tmp);
     await fs.rename(tmp, bootCtxPath);
+    if (process.env.MP_SUPERVISOR) {
+      execFileSync('python3', [process.env.MP_SUPERVISOR, 'deliver']);
+    }
     delivered = true;
   } catch (err) {
     await fs.rm(tmp, { force: true }).catch(() => {});
@@ -444,10 +463,14 @@ if (bootContext) {
     // that races a consume still has its stderr line.
     if (promotionSummary) {
       try {
-        const fh = await fs.open(bootCtxPath, 'r+'); // ENOENT once consumed
+        const live = process.env.MP_SUPERVISOR ? process.env.MP_LIVE : bootCtxPath;
+        const fh = await fs.open(live, 'r+'); // ENOENT once consumed
         try {
-          const { size } = await fh.stat();
-          await fh.write(`\n${promotionSummary}\n`, size);
+          // Never annotate another generation, even if it has reused the path.
+          const { size, ino, dev } = await fh.stat();
+          if (ino === deliveredFile.ino && dev === deliveredFile.dev) {
+            await fh.write(`\n${promotionSummary}\n`, size);
+          }
         } finally {
           await fh.close();
         }

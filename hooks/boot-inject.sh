@@ -60,6 +60,22 @@ PID_FILE="$SCRIPT_DIR/.replay-pid-${PROJECT_HASH}"
 # (loaded / pending / none) instead of guessing from the absence of BOOT_CTX.
 MARKER_FILE="$SCRIPT_DIR/.boot-marker-${SESSION_ID}"
 
+# A claim is owned by the injecting process. Rescue an interrupted claim
+# only if there is no newer pending summary.
+for leftover in "$BOOT_CTX".claim.*; do
+  [ -f "$leftover" ] || continue
+  owner=${leftover##*.}
+  case "$owner" in ''|*[!0-9]*) continue ;; esac
+  kill -0 "$owner" 2>/dev/null && continue
+  # Competing rescuers must not both publish the same stale inode.
+  rescued="$BOOT_CTX.claim.$$"
+  if mv "$leftover" "$rescued" 2>/dev/null; then
+    if ln "$rescued" "$BOOT_CTX" 2>/dev/null || [ -f "$BOOT_CTX" ]; then
+      rm -f "$rescued"
+    fi
+  fi
+done
+
 # Check if replay is still running
 replay_running() {
   [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null
@@ -98,9 +114,7 @@ fi
 # statusline shows ⏳pending instead of nothing, and the next
 # UserPromptSubmit can self-heal once BOOT_CTX appears.
 if [ -n "$SESSION_ID" ]; then
-  if [ -f "$BOOT_CTX" ]; then
-    EARLY_MARKER_STATE="loaded"
-  elif replay_running; then
+  if [ -f "$BOOT_CTX" ] || replay_running; then
     EARLY_MARKER_STATE="pending"
   else
     EARLY_MARKER_STATE="none"
@@ -146,8 +160,9 @@ fi
 
 STATUS=""
 MARKER_STATE=""
-if [ -f "$BOOT_CTX" ]; then
-  CONTEXT=$(cat "$BOOT_CTX")
+CLAIM="$BOOT_CTX.claim.$$"
+if [ -f "$BOOT_CTX" ] && mv "$BOOT_CTX" "$CLAIM" 2>/dev/null; then
+  CONTEXT=$(cat "$CLAIM")
   # Archive the replay output to a per-project append-only session log so
   # the structured summary (TITLE/SUMMARY/TODO/DECISIONS) outlives the
   # one-shot boot injection.
@@ -201,7 +216,6 @@ IHEADER
   # session auto-skip). Without this snapshot every skipped session breaks
   # the memory chain: the session AFTER the skip loads as "No boot
   # context available" because session-end's skip path writes nothing.
-  mv -f "$BOOT_CTX" "$SCRIPT_DIR/.boot-context-last-${PROJECT_HASH}"
   STATUS="[Boot context loaded from previous session.]"
   MARKER_STATE="loaded"
 elif replay_running; then
@@ -210,10 +224,6 @@ elif replay_running; then
 else
   STATUS="[No boot context available from previous session.]"
   MARKER_STATE="none"
-fi
-
-if [ -n "$SESSION_ID" ]; then
-  printf '%s' "$MARKER_STATE" > "$MARKER_FILE"
 fi
 
 # Safety-net sweep mirroring session-end.sh:46 — catches markers left behind
@@ -276,7 +286,13 @@ if [ -n "$CONTEXT" ]; then
       hookEventName: $event,
       additionalContext: $ctx
     }
-  }'
+  }' || exit 1
+  if [ -f "$CLAIM" ]; then
+    mv -f "$CLAIM" "$SCRIPT_DIR/.boot-context-last-${PROJECT_HASH}"
+  fi
+  if [ -n "$SESSION_ID" ]; then
+    printf '%s' "$MARKER_STATE" > "$MARKER_FILE"
+  fi
 fi
 
 exit 0

@@ -3,7 +3,7 @@
 # ~/.claude/statusline-token-rate.log. statusline-command.sh tails this log
 # (last 16 per session) for the turn-rate sparkline (line 3).
 #
-# Backfill semantics: scan the whole transcript for "turn boundaries" and
+# Backfill semantics: scan newly appended records for "turn boundaries" and
 # emit one log line per boundary whose cumulative-tokens count exceeds the
 # last one logged for this session. On a /resume'd session this catches
 # up all prior turns on the first Stop, so line 3 lights up immediately
@@ -48,51 +48,8 @@ if [ -f "$LOG" ]; then
   last_cum=$(awk -v sid="$session_id" '$2 == sid { m = $3+0 } END { print m+0 }' "$LOG")
 fi
 
-# Walk transcript: per-line parse (skip malformed via fromjson?), pre-filter
-# to assistant + non-isMeta user entries, then for each assistant-with-usage
-# emit cum_tokens iff the next entry in the filtered stream is a user-prompt
-# (string OR array-without-tool_result) or end-of-file.
-samples=$(
-  jq -cR 'fromjson? // empty' "$transcript" 2>/dev/null \
-  | jq -sr --argjson last_cum "$last_cum" '
-      def cum_tokens:
-        (.message.usage.input_tokens                // 0) +
-        (.message.usage.cache_creation_input_tokens // 0) +
-        (.message.usage.cache_read_input_tokens     // 0) +
-        (.message.usage.output_tokens               // 0);
-      def is_user_prompt:
-        .type == "user" and (
-          (.message.content | type) as $ct |
-          if   $ct == "string" then true
-          elif $ct == "array"  then ([.message.content[].type] | index("tool_result")) == null
-          else false end
-        );
-      [ .[] | select(
-          .type == "assistant" or
-          (.type == "user" and ((.isMeta // false) | not))
-      ) ] as $all |
-      [ $all | to_entries[] |
-        select(
-          .value.type == "assistant" and
-          (.value.message.usage // null) != null and
-          (.value | cum_tokens) > 0 and
-          (
-            ($all[.key + 1] // null) as $next |
-            $next == null or ($next | is_user_prompt)
-          )
-        ) | .value | cum_tokens
-      ] as $bounds |
-      # Monotonic-cum filter, compaction-aware: cum DROPS when the context
-      # compacts, so if every boundary sits below last_cum, re-baseline to
-      # 0 and emit the new regime instead of filtering forever.
-      (if (($bounds | max) // 0) < $last_cum then 0 else $last_cum end) as $base |
-      $bounds |
-      reduce .[] as $c ({prev: $base, out: []};
-        if $c > .prev then {prev: $c, out: (.out + [$c])} else . end
-      ) |
-      .out[]
-  ' 2>/dev/null
-)
+# Share the validated append checkpoint with the other Stop hook.
+samples=$(python3 "$(dirname "$0")/transcript.py" "$transcript" "$session_id" "$last_cum") || exit 0
 
 [ -z "$samples" ] && exit 0
 

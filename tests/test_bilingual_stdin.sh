@@ -124,7 +124,7 @@ esac
 # --- layer 2b: behavioral — memory-recall.sh with camelCase-only stdin ----
 ENGINE="$SBX/engine/hooks"
 mkdir -p "$ENGINE"
-for f in memory-recall.sh update-recall.mjs _lib.mjs; do
+for f in memory-recall.sh update-recall.mjs _lib.mjs memory_write.py diagnostic.py; do
   [ -f "$HOOKS/$f" ] && cp "$HOOKS/$f" "$ENGINE/"
 done
 chmod +x "$ENGINE/memory-recall.sh"

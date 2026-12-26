@@ -88,7 +88,7 @@ slugify() { printf '%s' "$1" | sed 's|[^a-zA-Z0-9]|-|g'; }
 # Layer A: session-end.sh stamps <sid>_end_handled on every handled path
 # ---------------------------------------------------------------------------
 SB_A="$TMP/sba/hooks"; mkdir -p "$SB_A"
-cp "$HOOKS/session-end.sh" "$LIB" "$SB_A/"
+cp "$HOOKS/transcript.py" "$HOOKS/replay_worker.py" "$HOOKS/diagnostic.py" "$HOOKS/session-end.sh" "$LIB" "$SB_A/"
 chmod +x "$SB_A/session-end.sh"
 BIN_A="$TMP/bin-a"; mkdir -p "$BIN_A"
 printf '#!/bin/sh\nexit 2\n' > "$BIN_A/node"; chmod +x "$BIN_A/node"
@@ -138,13 +138,13 @@ se_a "sid-a3" "$TR_A3"
 # it forever. The jq stub records a stamp that exists during a `-sr` scan.
 BIN_A4="$TMP/bin-a4"; mkdir -p "$BIN_A4"
 cp "$BIN_A/node" "$BIN_A4/node"
-REAL_JQ="$(command -v jq)"
-cat > "$BIN_A4/jq" <<JQSTUB
+REAL_JQ="$(command -v python3)"
+cat > "$BIN_A4/python3" <<JQSTUB
 #!/bin/sh
-case " \$* " in *" -sr "*) [ -f "$FH_A/.claude/hook_state/sid-a4_end_handled" ] && : > "$TMP/a4-early" ;; esac
+case " \$* " in *"/transcript.py "*) [ -f "$FH_A/.claude/hook_state/sid-a4_end_handled" ] && : > "$TMP/a4-early" ;; esac
 exec "$REAL_JQ" "\$@"
 JQSTUB
-chmod +x "$BIN_A4/jq"
+chmod +x "$BIN_A4/python3"
 TR_A4="$FH_A/.claude/projects/$SLUG_A/sid-a4.jsonl"
 mk_transcript "$TR_A4" "$PROJ_A" 6
 printf '{"session_id":"sid-a4","transcript_path":"%s","cwd":"%s"}' "$TR_A4" "$PROJ_A" \

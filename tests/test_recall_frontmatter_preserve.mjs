@@ -225,9 +225,9 @@ const flattened = '---\nname: x\nmetadata:\ntype: project\n---\nbody\n';
   const src = readFileSync(RECALL, 'utf8');
   has('recall src: tmp name is pid-suffixed', src, '.recall.tmp.${process.pid}');
   has('recall src: failed write unlinks its tmp', src, 'unlinkSync(tmp)');
-  /try\s*\{\s*writeFileSync\(tmp, out\)/.test(src)
-    ? ok('recall src: write+rename wrapped in try/catch')
-    : bad('recall src: write+rename wrapped in try/catch',
+  /try\s*\{\s*writeFileSync\(tmp, out, \{flag:'wx'/.test(src)
+    ? ok('recall src: exclusive write wrapped in try/catch')
+    : bad('recall src: exclusive write wrapped in try/catch',
           'try { writeFileSync(tmp, out)', 'absent');
 }
 

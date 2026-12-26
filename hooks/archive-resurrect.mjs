@@ -17,11 +17,11 @@
 // false positives would silently destroy a valid new memory by inheriting
 // wrong metadata.
 
-import { readFileSync, writeFileSync, renameSync, existsSync, statSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, basename, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fmParse, fmSetInPlace, fmSerialize, appendAudit } from './_lib.mjs';
+import { fmParse, fmSetInPlace, fmSerialize, appendAudit, lockStore, publishMemory, retireArchive } from './_lib.mjs';
 
 const [, , memoryPath] = process.argv;
 if (!memoryPath) process.exit(0);
@@ -50,87 +50,93 @@ const archivePath = join(memDir, 'archive', baseName);
 if (!existsSync(archivePath)) process.exit(0);
 if (!existsSync(memoryPath)) process.exit(0);
 
-let newBody, archiveBody;
-try {
-  newBody = readFileSync(memoryPath, 'utf8');
-  archiveBody = readFileSync(archivePath, 'utf8');
-} catch {
-  process.exit(0);
-}
-
-// Both files must have well-formed frontmatter for safe metadata transfer.
-// Shared fmParse (_lib.mjs): whitespace-tolerant key reads. The legacy
-// local parser collected only column-0 keys and re-serialized the file
-// from that map — nested `metadata:` children and any unmatched line were
-// silently DELETED from the resurrected memory. The shared helpers set
-// the three inherited keys IN PLACE and keep every other byte verbatim
-// (same never-reshape contract as update-recall.mjs; SCHEMA.md).
-const newFm = fmParse(newBody);
-const archiveFm = fmParse(archiveBody);
-
-// If either side is malformed, do nothing. The new write stays as-is and
-// the archive copy is left untouched for a human to inspect.
-if (!newFm || !archiveFm) process.exit(0);
-
-const today = new Date().toISOString().slice(0, 10);
-
-// Inherit metadata from archive. `created` and `recall_count` carry the
-// recurrence signal forward; `last_recalled` from the pre-archive era is
-// stale, so we drop it (the recall hook will repopulate on next Read).
-const archivedCreated = archiveFm.keys.get('created');
-const archivedRecallCount = archiveFm.keys.get('recall_count');
-
-if (archivedCreated) fmSetInPlace(newFm.lines, 'created', archivedCreated);
-if (archivedRecallCount) fmSetInPlace(newFm.lines, 'recall_count', archivedRecallCount);
-fmSetInPlace(newFm.lines, 'last_reviewed', today);
-
-const out = fmSerialize(newFm.lines, newFm.rest, newFm.eol);
-
-// Atomic write: tmp + rename.
-const tmp = `${memoryPath}.resurrect.tmp`;
-try {
-  writeFileSync(tmp, out);
-  renameSync(tmp, memoryPath);
-} catch {
-  try { unlinkSync(tmp); } catch {}
-  process.exit(0);
-}
-
-// Compute days_in_archive for the audit line.
-let daysInArchive = '?';
-try {
-  const archStat = statSync(archivePath);
-  const ageMs = Date.now() - archStat.mtimeMs;
-  daysInArchive = String(Math.round(ageMs / 86400000));
-} catch {}
-
-// Delete archive copy. If this fails we leave the duplicate; memory-lint
-// will surface it on next audit.
-try {
-  unlinkSync(archivePath);
-} catch {}
-
-// Re-sync the FTS5 index for BOTH paths (update-recall's promotion idiom):
-// the unlink above is out-of-band — no PostToolUse fires for unlinkSync —
-// so the archive row went stale until the SessionEnd reconcile. The active
-// path is re-upserted too (this script just mutated its frontmatter after
-// the Write-hook indexer may have already read it). Backgrounded.
-try {
-  const indexer = join(dirname(fileURLToPath(import.meta.url)), '..', 'index', 'index-memories.py');
-  if (existsSync(indexer)) {
-    spawn('python3', [indexer, '--file', archivePath, '--quiet'], { detached: true, stdio: 'ignore' }).unref();
-    spawn('python3', [indexer, '--file', memoryPath, '--quiet'], { detached: true, stdio: 'ignore' }).unref();
+lockStore(memDir);
+resurrect(0);
+function resurrect(attempt, initialArchive) {
+  let newBody, archiveBody;
+  try {
+    newBody = readFileSync(memoryPath, 'utf8');
+    archiveBody = readFileSync(archivePath, 'utf8');
+    if (attempt && archiveBody !== initialArchive) return;
+  } catch {
+    process.exit(0);
   }
-} catch {
-  // non-fatal — SessionEnd reconcile will catch it
-}
 
-// Audit log. Dotfile prefix so memory-lint skips it.
-const logPath = join(memDir, '.archive-resurrect.log');
-const stamp = new Date().toISOString();
-const created = archivedCreated || '?';
-const recallCount = archivedRecallCount || '0';
-const logLine = `${stamp} resurrect ${baseName} (created=${created}, recall_count=${recallCount}, days_in_archive=${daysInArchive})\n`;
-try {
-  appendAudit(logPath, logLine);
-} catch {}
+  // Both files must have well-formed frontmatter for safe metadata transfer.
+  // Shared fmParse (_lib.mjs): whitespace-tolerant key reads. The legacy
+  // local parser collected only column-0 keys and re-serialized the file
+  // from that map — nested `metadata:` children and any unmatched line were
+  // silently DELETED from the resurrected memory. The shared helpers set
+  // the three inherited keys IN PLACE and keep every other byte verbatim
+  // (same never-reshape contract as update-recall.mjs; SCHEMA.md).
+  const newFm = fmParse(newBody);
+  const archiveFm = fmParse(archiveBody);
+
+  // If either side is malformed, do nothing. The new write stays as-is and
+  // the archive copy is left untouched for a human to inspect.
+  if (!newFm || !archiveFm) process.exit(0);
+
+  const today = new Date().toISOString().slice(0, 10);
+
+  // Inherit metadata from archive. `created` and `recall_count` carry the
+  // recurrence signal forward; `last_recalled` from the pre-archive era is
+  // stale, so we drop it (the recall hook will repopulate on next Read).
+  const archivedCreated = archiveFm.keys.get('created');
+  const archivedRecallCount = archiveFm.keys.get('recall_count');
+
+  if (archivedCreated) fmSetInPlace(newFm.lines, 'created', archivedCreated);
+  if (archivedRecallCount) fmSetInPlace(newFm.lines, 'recall_count', archivedRecallCount);
+  fmSetInPlace(newFm.lines, 'last_reviewed', today);
+
+  const out = fmSerialize(newFm.lines, newFm.rest, newFm.eol);
+
+  // Publish only against the snapshot read above.
+  const tmp = `${memoryPath}.resurrect.tmp.${process.pid}`;
+  try {
+    writeFileSync(tmp, out, {flag:'wx', mode:0o600});
+  } catch (err) {
+    if (err.code !== 'EEXIST') { try { unlinkSync(tmp); } catch {} }
+    throw err;
+  }
+
+  if (!publishMemory(memoryPath, tmp, newBody)) {
+    if (attempt < 3) return resurrect(attempt + 1, archiveBody);
+    throw new Error("memory changed repeatedly during resurrection");
+  }
+
+  // Compute days_in_archive for the audit line.
+  let daysInArchive = '?';
+  try {
+    const archStat = statSync(archivePath);
+    const ageMs = Date.now() - archStat.mtimeMs;
+    daysInArchive = String(Math.round(ageMs / 86400000));
+  } catch {}
+
+  // Leave a concurrently revised archive in place for manual review.
+  if (!retireArchive(archivePath, archiveBody)) return;
+
+  // Re-sync the FTS5 index for BOTH paths (update-recall's promotion idiom):
+  // the unlink above is out-of-band — no PostToolUse fires for unlinkSync —
+  // so the archive row went stale until the SessionEnd reconcile. The active
+  // path is re-upserted too (this script just mutated its frontmatter after
+  // the Write-hook indexer may have already read it). Backgrounded.
+  try {
+    const indexer = join(dirname(fileURLToPath(import.meta.url)), '..', 'index', 'index-memories.py');
+    if (existsSync(indexer)) {
+      spawn('python3', [indexer, '--file', archivePath, '--quiet'], { detached: true, stdio: 'ignore' }).unref();
+      spawn('python3', [indexer, '--file', memoryPath, '--quiet'], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch {
+    // non-fatal — SessionEnd reconcile will catch it
+  }
+
+  // Audit log. Dotfile prefix so memory-lint skips it.
+  const logPath = join(memDir, '.archive-resurrect.log');
+  const stamp = new Date().toISOString();
+  const created = archivedCreated || '?';
+  const recallCount = archivedRecallCount || '0';
+  const logLine = `${stamp} resurrect ${baseName} (created=${created}, recall_count=${recallCount}, days_in_archive=${daysInArchive})\n`;
+  try {
+    appendAudit(logPath, logLine);
+  } catch {}
+}

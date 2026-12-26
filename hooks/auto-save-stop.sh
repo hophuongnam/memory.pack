@@ -43,7 +43,7 @@ mkdir -p "$STATE_DIR"
 # one-file-per-session lifecycle, or each would leak one file per session.
 # orphan-baseline deliberately matches NONE of these globs: it is the
 # permanent pre-feature exemption anchor, never per-session state.
-find "$STATE_DIR" \( -name '*_last_save' -o -name '*_turns' -o -name '*_end_handled' \) -type f -mtime +7 -delete 2>/dev/null
+find "$STATE_DIR" \( -name '*_last_save' -o -name '*_turns' -o -name '*_transcript.json' -o -name '*_end_handled' \) -type f -mtime +7 -delete 2>/dev/null
 if [ -f "$STATE_DIR/hook.log" ]; then
     _log_bytes=$(wc -c < "$STATE_DIR/hook.log" 2>/dev/null | tr -d ' ')
     if [ -n "$_log_bytes" ] && [ "$_log_bytes" -gt 524288 ] 2>/dev/null; then
@@ -82,7 +82,8 @@ fi
 # bookkeeping, so "50 exchanges" actually meant ~50 transcript entries — a
 # handful of real turns in tool-heavy sessions (hook.log shows triggers at
 # "exchange 179/237"). _mp_real_user_turns counts only genuine prompts.
-EXCHANGE_COUNT=$(_mp_real_user_turns "$TRANSCRIPT_PATH")
+COUNTS=$(_mp_transcript_counts "$TRANSCRIPT_PATH" "$SESSION_ID") || { echo "{}"; exit 0; }
+read -r EXCHANGE_COUNT _ RELEVANT_OUTPUT <<< "$COUNTS"
 
 # Track last save point for this session. The state file holds two INDEPENDENT
 # baselines: "<turns_at_last_turn_save> <relevant_at_last_size_save>".
@@ -107,7 +108,6 @@ case "$LAST_SAVE_RELEVANT" in ''|*[!0-9]*) LAST_SAVE_RELEVANT=0 ;; esac
 # Current relevant-output size = the size axis (conv + exec results + edit
 # inputs; _mp_relevant_output_chars). Guarded: missing/unreadable → 0, and
 # EXCHANGE_COUNT is also 0 on those same sessions, so the axis stays dormant.
-RELEVANT_OUTPUT=$(_mp_relevant_output_chars "$TRANSCRIPT_PATH")
 case "$RELEVANT_OUTPUT" in ''|*[!0-9]*) RELEVANT_OUTPUT=0 ;; esac
 
 SINCE_LAST=$((EXCHANGE_COUNT - LAST_SAVE))
@@ -146,12 +146,7 @@ if { [ "$SINCE_LAST" -ge "$SAVE_INTERVAL" ] || [ "$RELEVANT_SINCE" -ge "$MP_AUTO
     echo "[$(date '+%H:%M:%S')] TRIGGERING SAVE at exchange $EXCHANGE_COUNT (${RELEVANT_OUTPUT} relevant-chars)" >> "$STATE_DIR/hook.log"
 
     SCHEMA_REF="${MEMORY_PACK_HOME:-$HOME/.memory-pack}/SCHEMA.md"
-    cat << HOOKJSON
-{
-  "decision": "block",
-  "reason": "AUTO-SAVE checkpoint reached. Review this session and save anything worth preserving to the per-project memory store (~/.claude/projects/*/memory/). Focus on: key decisions, non-obvious learnings, user preferences, project state. Follow the canonical auto-memory schema at $SCHEMA_REF — it defines types, frontmatter, MEMORY.md section grouping, ≤150-char index entries, and the 150-line soft cap **on MEMORY.md** (the harness hard-truncates MEMORY.md at 200 lines or 25KB; this cap applies ONLY to the MEMORY.md index file, NOT to individual per-memory files, which have no length limit). Update existing memories on the same topic instead of creating duplicates. Then continue or end as appropriate."
-}
-HOOKJSON
+    jq -n --arg reason "AUTO-SAVE checkpoint reached. Review this session and save anything worth preserving to the per-project memory store (~/.claude/projects/*/memory/). Focus on: key decisions, non-obvious learnings, user preferences, project state. Follow the canonical auto-memory schema at $SCHEMA_REF — it defines types, frontmatter, MEMORY.md section grouping, ≤150-char index entries, and the 150-line soft cap **on MEMORY.md** (the harness hard-truncates MEMORY.md at 200 lines or 25KB; this cap applies ONLY to the MEMORY.md index file, NOT to individual per-memory files, which have no length limit). Update existing memories on the same topic instead of creating duplicates. Then continue or end as appropriate." '{decision:"block",reason:$reason}'
 else
     echo "{}"
 fi

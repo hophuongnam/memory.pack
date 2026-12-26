@@ -234,3 +234,39 @@ export function resolveSdkSpecifier({ env = process.env, exists = existsSync } =
 
   return SDK_PKG;
 }
+
+import {pathToFileURL} from 'node:url';
+export async function loadSdk(spec = resolveSdkSpecifier()) {
+  return import(spec === SDK_PKG ? spec : pathToFileURL(spec).href);
+}
+
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const memoryWriter = fileURLToPath(new URL('./memory_write.py', import.meta.url));
+
+// Both hooks take the same root lock before reading counters, sidecars or
+// MEMORY.md. Python supplies flock on Linux and macOS without an npm module.
+export function lockStore(root) {
+  if (process.env.MP_MEMORY_LOCK_FD) {
+    delete process.env.MP_MEMORY_LOCK_FD;
+    return;
+  }
+  const child = spawnSync('python3', [memoryWriter, 'lock', root,
+    process.execPath, ...process.execArgv, ...process.argv.slice(1)], {stdio:'inherit'});
+  if (child.status !== 0) {
+    const log = fileURLToPath(new URL('./diagnostic.py', import.meta.url));
+    spawnSync('python3', [log, 'memory', 'worker_failed']);
+  }
+  process.exit(child.status ?? 1);
+}
+
+export function publishMemory(file, tmp, expected) {
+  const result = spawnSync('python3', [memoryWriter, 'publish', file, tmp], {input:expected});
+  if (result.status === 2) return false;
+  if (result.status !== 0) throw new Error('memory update failed, inspect diagnostics');
+  return true;
+}
+
+export function retireArchive(path, expected) {
+  return spawnSync('python3', [memoryWriter, 'retire', path], {input:expected}).status === 0;
+}

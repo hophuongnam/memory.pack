@@ -29,8 +29,9 @@ your repos, or Claude Code itself.
 - **macOS and Linux** are supported directly.
 - **Windows: use WSL2** — the engine runs unchanged there. A native PowerShell
   port is intentionally not provided.
-- `python3` must have the stdlib `sqlite3` with FTS5 (true on all standard
-  builds). Any `md5sum`/`md5` works (GNU, BSD, or uutils).
+- Python 3.8+ and the `sqlite3` CLI both need FTS5. The preflight tests both.
+  Memory updates use file locks and atomic file exchange on macOS and Linux.
+  Use a local filesystem that supports these operations. Any `md5sum`/`md5` works (GNU, BSD, or uutils).
 
 Install the prerequisites if needed:
 
@@ -69,14 +70,18 @@ session start, so the current session won't have them.
 | `--prefix DIR` | install the engine to `DIR` (default: `~/.memory-pack`, or `$MEMORY_PACK_HOME`) |
 | `--with-sdk` | also install `@anthropic-ai/claude-agent-sdk` engine-local (enables replay — see [Replay](#replay--the-sdk)) |
 | `--check` | preflight dependencies only, then exit (no changes) |
+| `--doctor` | check installed hooks, links, SDK availability and index freshness without repairing them |
 | `--uninstall` | remove Memory.Pack (see [Uninstall](#uninstall)) |
 | `--purge` | with `--uninstall`: also delete the engine directory |
 
 ### What the installer does (all idempotent, all reversible)
 
 1. Preflights `bash git python3 jq sqlite3 node`.
-2. Copies the engine to the prefix (`~/.memory-pack` by default) — no `.git`,
-   no runtime state.
+2. Copies the engine into a dedicated directory and records owned files,
+   commands and links in `.memory-pack-install.json`. New installs need an
+   empty or absent destination. A legacy install can upgrade in place when
+   its engine files and `settings.json` agree on the prefix. Upgrades prune
+   only previously recorded engine paths and retain runtime state.
 3. Merges the hook registrations from `install/hooks.manifest.json` (the
    canonical list) + `env.MEMORY_PACK_HOME` into
    `~/.claude/settings.json`. Your existing hooks and any unrelated keys are
@@ -98,9 +103,8 @@ cd memory.pack && git pull && ./install.sh
 
 ## After install — what you'll see
 
-- **New sessions** open with a short replayed summary of your previous session.
-- Claude **writes memories** automatically (periodically, and at session end)
-  into a per-project store at
+- **New sessions** can receive a summary of your previous session when the replay SDK is enabled.
+- Claude receives automatic save prompts during longer sessions. Replay can also propose memories for review. The per-project store lives at
   `~/.claude/projects/<project-slug>/memory/`.
 - Relevant memories are **auto-surfaced** at the top of a turn when they match
   what you're working on.
@@ -118,10 +122,10 @@ grep-able, and yours. The contract (types, frontmatter, lifecycle) is
 ~/.memory-pack/install.sh --uninstall          # or ./install.sh --uninstall from the clone
 ```
 
-This removes the manifest hooks, `env.MEMORY_PACK_HOME`, the `.statusLine` entry, and
-the statusline symlink — and **only** those. Foreign hooks, foreign env keys,
-and a clean host's `settings.json` are restored exactly as they were
-pre-install. Your memory store is left intact.
+Uninstall removes owned hook commands, links, the schema pointer and engine
+settings. It leaves memories in place. For a custom prefix, pass the same
+`--prefix DIR` to install, doctor and uninstall. Purge requires a matching
+installation receipt and stops if it finds unrelated files in the directory.
 
 Also delete the installed engine directory:
 
@@ -151,6 +155,39 @@ export CLAUDE_AGENT_SDK=/path/to/sdk.mjs         # point at an existing copy
 
 ---
 
+## Automatic recall
+
+Search covers all projects by default. Current-project hits get a 1.25×
+ranking weight. Set `MEMORY_SEARCH_SCOPE=project` to restrict automatic
+hints to the current project. If the hook cannot identify the project in
+that mode, it emits nothing. Manual `/memory-search` stays cross-project.
+
+The default BM25 cutoff is −8. In indexes with at most 32 documents,
+a match can also qualify by covering at least 80% of query words with
+three or more exact matches. Setting `MEMORY_SEARCH_THRESHOLD` disables
+that fallback. Run `python3 tests/benchmark_recall.py` for offline results
+on two synthetic corpora, including unrelated hits, bytes and latency.
+
+## Diagnostics and recovery
+
+Run `./install.sh --doctor` after installing. This also supports a development
+checkout wired directly in `settings.json`. With no prefix override, the doctor
+checks the configured engine. A missing optional SDK disables
+replay and preserves the last summary. To refresh a stale index, run
+`python3 "${MEMORY_PACK_HOME:-$HOME/.memory-pack}/index/index-memories.py"`
+with the correct prefix in `MEMORY_PACK_HOME`.
+
+Worker events go to `~/.claude/hook_state/diagnostics.jsonl`. The log keeps
+one previous file and rotates at 256 KiB. It records time, component and
+event code. A busy index is left intact after bounded retries. A confirmed
+corrupt index is replaced only after a complete rebuild and integrity check.
+The original Markdown store remains authoritative.
+
+The Stop hooks share per-session `*_transcript.json` checkpoints under
+`~/.claude/hook_state/`. They retain counters, token samples, pending tool IDs
+and file fingerprints. They expire after seven days and can be removed to
+force a fresh scan after manual transcript edits.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -159,7 +196,7 @@ export CLAUDE_AGENT_SDK=/path/to/sdk.mjs         # point at an existing copy
 | Hooks don't seem active | open a **new** Claude Code session — hooks load at session start |
 | Warning: `claude-agent-sdk NOT found` | expected without the SDK; see [Replay](#replay--the-sdk). Everything except replay still works |
 | Host can't reach github (no HTTPS/443) | on a machine with access: `git archive HEAD \| gzip > mp.tgz`, copy it over (e.g. `scp`), `tar -xzf` it, then run `./install.sh` from the extracted tree |
-| Did it install correctly? | `./install.sh --check` (deps); the test suite under `tests/` validates the engine itself |
+| Did it install correctly? | `./install.sh --doctor` checks the installation, `--check` only checks prerequisites |
 
 ---
 

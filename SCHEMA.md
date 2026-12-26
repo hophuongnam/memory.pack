@@ -88,6 +88,16 @@ Half-lives by type:
 
 Archive is always a proposal, never auto-action. Whether surfaced via DECAYED or INDEX CAP, the lint run waits for per-item user confirmation before touching any file.
 
+## Concurrent updates
+
+Recall, promotion and resurrection share a per-store file lock. Metadata
+updates verify the read snapshot, exchange the files atomically, and check
+the displaced copy. If the memory changed, the worker retries from fresh
+contents up to three times. A conflict during recovery preserves both
+versions for inspection and logs `concurrent_versions_retained`. Check
+the sibling temporary file before deleting it. A changed archive remains
+available for review.
+
 ## Auto-resurrect on slug collision
 
 The archive is not a graveyard — it is a recurrence detector. `Memory.Pack/hooks/archive-resurrect.sh` (PostToolUse on Write) fires every time a memory file is written and silently inherits archived metadata when the new file's basename collides with an entry in `<memory-dir>/archive/`. No prompt, no merge of body content.
@@ -110,13 +120,13 @@ The archive is not a graveyard — it is a recurrence detector. `Memory.Pack/hoo
 
 ## Auto-promote on recall threshold
 
-Archive is also not a one-way gate. `Memory.Pack/hooks/update-recall.mjs` (backgrounded by `memory-recall.sh` PostToolUse on Read) fires when an **archived** memory is Read mid-session, bumps `recall_count` and `last_recalled` like any other recall, and — if the post-bump `recall_count` clears `MEMORY_PROMOTION_THRESHOLD` (default `3`) — atomically moves the file out of `archive/` and back into the active memory dir.
+Archive is also not a one-way gate. `Memory.Pack/hooks/update-recall.mjs` (backgrounded by `memory-recall.sh` PostToolUse on Read) fires when an **archived** memory is Read mid-session, bumps `recall_count` and `last_recalled` like any other recall, and — if the post-bump `recall_count` clears `MEMORY_PROMOTION_THRESHOLD` (default `3`) — promotes the file out of `archive/` and back into the active memory dir.
 
 **Trigger:** Read of `~/.claude/projects/<slug>/memory/archive/<basename>.md` AND post-bump `recall_count >= MEMORY_PROMOTION_THRESHOLD`.
 
 **Action (atomic):**
 1. Bump `recall_count` and `last_recalled` in the archived file's frontmatter (normal recall flow).
-2. `renameSync` the file from `<dir>/archive/<basename>.md` to `<dir>/<basename>.md`.
+2. Create the active path with an exclusive hard link, then retire the archive only if its contents still match. A concurrent active file always wins.
 3. Move the per-session recall sidecar (`.recalled-<sid>-<slug>.touched`) from `archive/` to the active dir so same-session re-Reads still dedup correctly.
 4. Insert an entry into `MEMORY.md` under the type-appropriate section (`## User & feedback` / `## Projects` / `## Infrastructure & reference`), idempotent on filename collision.
 5. Background-trigger the FTS5 indexer to delete the archive entry and insert the active entry.
